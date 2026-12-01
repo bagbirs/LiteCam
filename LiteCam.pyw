@@ -1185,8 +1185,12 @@ class TutkPlayback(threading.Thread):
                     for packet in codec.parse(data):
                         for frame in codec.decode(packet):
                             image = frame.to_ndarray(format="bgr24")
-                            cur_when = (self.begin + datetime.timedelta(seconds=max(0, pts - pts0))
-                                        if pts0 and pts >= pts0 else self.begin)
+                            if pts > 1_000_000_000:
+                                cur_when = datetime.datetime.fromtimestamp(pts)
+                            elif pts0 and pts >= pts0:
+                                cur_when = self.begin + datetime.timedelta(seconds=pts - pts0)
+                            else:
+                                cur_when = self.begin
                             with self.lock:
                                 self.frames[ch_id] = image
                                 self.seq += 1
@@ -3054,12 +3058,13 @@ class App:
                 return
             file = min(known, key=lambda f: abs((_parse_time(f["BeginTime"]) - when).total_seconds()))
             when = _parse_time(file["BeginTime"])
-        # последний файл камера ещё пишет - его воспроизведение часто не начинается
-        if len(self.archive_files) > 1 and file is self.archive_files[-1]:
-            end = _parse_time(file.get("EndTime"))
-            if end is None or (datetime.datetime.now() - end).total_seconds() < 120:
-                file = self.archive_files[-2]
-                when = _parse_time(file["BeginTime"])
+        # у DVRIP последний файл камера ещё пишет - его воспроизведение часто не начинается
+        if self.archive_cam.cfg.get("archive_proto") != "tutk":
+            if len(self.archive_files) > 1 and file is self.archive_files[-1]:
+                end = _parse_time(file.get("EndTime"))
+                if end is None or (datetime.datetime.now() - end).total_seconds() < 120:
+                    file = self.archive_files[-2]
+                    when = _parse_time(file["BeginTime"])
         if auto:
             # на повторной попытке начинаем с начала куска - так камера отвечает надёжнее
             begin = _parse_time(file.get("BeginTime"))
@@ -3184,10 +3189,10 @@ class App:
             if frame is not None and seq != self.archive_seq:
                 self.archive_seq = seq
                 self.archive_draw_frame(frame)
-                if self.archive_loading:
+                if self.archive_loading and self.archive_seek_job is None:
                     self.archive_hide_loading()
                     self.archive_feedback(f"Смотрю с {self.archive_time:%H:%M:%S}")
-            if when is not None:
+            if when is not None and self.archive_seek_job is None:
                 self.archive_time = when
             if not play.is_alive() and self.archive_playing:
                 self.archive_restarts += 1
@@ -3219,14 +3224,17 @@ class App:
         self.archive_move_playhead()
         self.archive_job = self.root.after(100, self.archive_tick)
 
+    def _archive_time_at_x(self, x):
+        width = max(self.arch_timeline.winfo_width(), 1)
+        ratio = min(max(x / width, 0.0), 1.0)
+        span = (self.archive_t1 - self.archive_t0).total_seconds()
+        return self.archive_t0 + datetime.timedelta(seconds=ratio * span)
+
     def archive_seek(self, event):
         """Клик/протяжка по шкале: сразу видно, куда попали, а грузим после отпускания."""
         if not self.archive_visible or not self.archive_files or self.archive_t0 is None:
             return
-        width = max(self.arch_timeline.winfo_width(), 1)
-        ratio = min(max(event.x / width, 0.0), 1.0)
-        span = (self.archive_t1 - self.archive_t0).total_seconds()
-        self.archive_time = self.archive_t0 + datetime.timedelta(seconds=ratio * span)
+        self.archive_time = self._archive_time_at_x(event.x)
         self.archive_move_playhead()
         self.archive_show_loading(f"Загрузка {self.archive_time:%H:%M:%S}…")
         self.archive_feedback(f"Загрузка записи с {self.archive_time:%H:%M:%S}…")
@@ -3245,6 +3253,9 @@ class App:
             self.archive_play_at(self.archive_time)
 
     def archive_seek_done(self, event):
+        if not self.archive_visible or not self.archive_files or self.archive_t0 is None:
+            return
+        self.archive_time = self._archive_time_at_x(event.x)
         self.archive_seek_fire()
 
     def archive_place_loading(self):
