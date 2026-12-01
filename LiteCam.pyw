@@ -69,6 +69,7 @@ MOTION_CLOCK_ROWS = 10   # верхние строки кадра 160x90 с ча
 DVRIP_PORT = 34567              # архив на карте камеры (Xiongmai/NETSurveillance)
 TUTK_BRIDGE = APP_DIR / "tutk_bridge.exe"
 TUTK_DLL_DIRS = (
+    APP_DIR / "tutk_dlls",
     Path(r"C:\Program Files (x86)\CAM720VmsTools"),
     Path(r"C:\Program Files\CAM720VmsTools"),
 )
@@ -1025,10 +1026,12 @@ def _cam720_decrypt(b64_text):
 
 def _cam720_device_info(host):
     """Читает UID и пароль TUTK из кэша CAM720VmsTools для указанного IP (если есть)."""
-    d = _cam720_dir()
-    if d is None:
+    for d in TUTK_DLL_DIRS:
+        cache = d / "appConfigure" / "DeviceMessage" / "LanDeviceListCache.json"
+        if cache.exists():
+            break
+    else:
         return None
-    cache = d / "appConfigure" / "DeviceMessage" / "LanDeviceListCache.json"
     try:
         items = json.loads(cache.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -2812,10 +2815,12 @@ class App:
         self.archive_cam = cam
         info = _cam720_device_info(cam.onvif.host or cam.cfg.get("host", ""))
         user = cam.cfg.get("archive_user") or (info and info["user"]) or cam.cfg.get("user") or "admin"
-        if "archive_password" in cam.cfg and cam.cfg["archive_password"]:
-            password = cam.cfg["archive_password"]
-        elif info and info["password"]:
+        saved_pass = cam.cfg.get("archive_password", "")
+        # Если в archive_password по ошибке сохранился RTSP-пароль, а в кэше CAM720 есть отдельный TUTK-пароль — берём его
+        if info and info["password"] and saved_pass in ("", cam.cfg.get("password", "")):
             password = info["password"]
+        elif saved_pass:
+            password = saved_pass
         else:
             password = cam.cfg.get("password", "")
         if info and not cam.cfg.get("tutk_uid"):
@@ -2930,25 +2935,23 @@ class App:
                         return
             # Fallback / прямой режим для камер CAM720 / JA-A1K (TUTK P2P)
             try:
-                uid = cam.cfg.get("tutk_uid")
-                if not uid:
-                    info = _cam720_device_info(host)
-                    if info:
-                        uid = info["uid"]
-                        if not password and info["password"]:
-                            password_eff = info["password"]
-                            user_eff = info["user"]
-                        else:
-                            user_eff, password_eff = user, password
-                    else:
-                        uid = tutk_discover_uid(host)
-                        user_eff, password_eff = user, password
-                else:
-                    user_eff, password_eff = user, password
+                info = _cam720_device_info(host)
+                uid = cam.cfg.get("tutk_uid") or (info and info["uid"]) or tutk_discover_uid(host)
                 if not uid:
                     raise DvripError("камера не отвечает ни по DVRIP (34567), ни по TUTK P2P")
                 cam.cfg["tutk_uid"] = uid
-                files = tutk_files(uid, user_eff, password_eff, t0, t1)
+                user_eff, password_eff = user, password
+                try:
+                    files = tutk_files(uid, user_eff, password_eff, t0, t1)
+                except DvripError as err:
+                    if "-20040" in str(err) and info and info["password"] and info["password"] != password_eff:
+                        user_eff, password_eff = info["user"], info["password"]
+                        files = tutk_files(uid, user_eff, password_eff, t0, t1)
+                        cam.cfg["archive_user"] = user_eff
+                        cam.cfg["archive_password"] = password_eff
+                        self.inbox.put(lambda u=user_eff, p=password_eff: (self.arch_user.set(u), self.arch_pass.set(p)))
+                    else:
+                        raise
                 cam.cfg["archive_proto"] = "tutk"
                 self.inbox.put(lambda: self.archive_loaded(files, None))
             except Exception as error:
