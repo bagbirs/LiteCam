@@ -21,6 +21,7 @@ import base64
 import copy
 import ctypes
 import datetime
+from fractions import Fraction
 import hashlib
 import html
 import json
@@ -3446,7 +3447,7 @@ class App:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 proc = subprocess.Popen(
                     [str(TUTK_BRIDGE), str(dll_dir), "play", uid, user, password,
-                     str(int(when.timestamp())), str(ch), "16"],
+                     str(int(when.timestamp())), str(ch), "1"],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
                 )
                 stdout = proc.stdout
@@ -3467,15 +3468,26 @@ class App:
                     if ch_id not in outs:
                         p = REC_DIR / f"{safe_filename(cam.name)}_ch{ch_id + 1}_{when:%Y-%m-%d_%H-%M-%S}.mp4"
                         paths[ch_id] = p
-                        out = av.open(str(p), "w", format="mp4", options={"movflags": "frag_keyframe+empty_moov"})
+                        out = av.open(str(p), "w", format="mp4", options={"movflags": "+faststart"})
                         stream = out.add_stream("h264", rate=15)
+                        stream.time_base = Fraction(1, 90000)
                         outs[ch_id] = (out, stream, 0)
                         codecs[ch_id] = av.CodecContext.create("h264", "r")
                     out, stream, idx = outs[ch_id]
                     for pkt in codecs[ch_id].parse(data):
+                        if idx == 0:
+                            # Ждём первый keyframe с SPS/PPS, чтобы плеер Windows мог открыть файл
+                            if not pkt.is_keyframe:
+                                continue
+                            sps_pps = data[:data.find(b"\x00\x00\x00\x01\x65")] if b"\x00\x00\x00\x01\x65" in data else b""
+                            if sps_pps and not stream.codec_context.extradata:
+                                stream.codec_context.extradata = sps_pps
                         pkt.stream = stream
-                        pkt.pts = idx
-                        pkt.dts = idx
+                        pkt.time_base = Fraction(1, 90000)
+                        ts_val = idx * 6000   # 15 fps -> 90000 / 15 = 6000 тиков на кадр
+                        pkt.pts = ts_val
+                        pkt.dts = ts_val
+                        pkt.duration = 6000
                         out.mux(pkt)
                         idx += 1
                     outs[ch_id] = (out, stream, idx)
