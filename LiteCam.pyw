@@ -29,6 +29,8 @@ import os
 import queue
 import re
 import socket
+import struct
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -63,6 +65,18 @@ MOTION_COOLDOWN = 20   # с: не чаще одного сигнала на по
 MOTION_BADGE = 4       # с: сколько горит значок «движение»
 MASK_W, MASK_H = 32, 18  # сетка маски движения (клетка = 5x5 точек кадра 160x90, по которому ищем движение)
 MOTION_CLOCK_ROWS = 10   # верхние строки кадра 160x90 с часами камеры - там движение не ищем никогда
+
+DVRIP_PORT = 34567              # архив на карте камеры (Xiongmai/NETSurveillance)
+TUTK_BRIDGE = APP_DIR / "tutk_bridge.exe"
+TUTK_DLL_DIRS = (
+    Path(r"C:\Program Files (x86)\CAM720VmsTools"),
+    Path(r"C:\Program Files\CAM720VmsTools"),
+)
+DVRIP_HEADER = struct.Struct("<BBxxIIBBHI")
+DVRIP_CODES = {203: "неверный пароль", 204: "неверное имя пользователя",
+               205: "вход временно заблокирован", 206: "вход временно запрещён"}
+TAG_COLORS = {"R": "#2f7d32", "M": "#ffb020", "P": "#c62828", "H": "#c62828"}
+TAG_NAMES = {"R": "обычная запись", "M": "движение", "P": "человек", "H": "человек"}
 
 BG, PANEL, FG, MUTED, ACCENT, ORANGE = "#1b1c1f", "#26282c", "#e6e6e6", "#9aa0a6", "#3d8bfd", "#ffb020"
 
@@ -179,6 +193,11 @@ class Onvif:
             self.source = result[0][1] or self.source
         return result
 
+    def nodes(self):
+        """Есть ли у камеры настоящий поворот: некоторые отвечают «да», а мотора нет."""
+        t = self.call(self.path("PTZ"), f'<GetNodes xmlns="{NS_PTZ}"/>')
+        return bool(re.search(r"<PTZNode\b", t))
+
     def stream_uri(self, profile):
         t = self.call(self.path("Media"), f'<GetStreamUri xmlns="{NS_MEDIA}"><StreamSetup>'
                                           f'<Stream xmlns="{NS_TT}">RTP-Unicast</Stream>'
@@ -208,8 +227,30 @@ class Onvif:
                                         "<ForcePersistence>true</ForcePersistence></SetImagingSettings>")
 
 
-def discover(wait=2.5):
-    """Ищет ONVIF-камеры в локальной сети (WS-Discovery). Возвращает {ip: порт ONVIF}."""
+def local_ipv4():
+    """Свой адрес в сети (по маршруту наружу), не зависит от имени компьютера."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 53))
+            return s.getsockname()[0]
+    except OSError:
+        return None
+
+
+def _discover_parse(data, found):
+    m = re.search(rb"XAddrs>([^<]+)<", data)
+    for addr in (m[1].decode(errors="replace").split() if m else []):
+        u = urlsplit(addr)
+        if u.hostname and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", u.hostname):
+            found.setdefault(u.hostname, u.port or 80)
+
+
+def discover(wait=4.0, subnet=None):
+    """Ищет ONVIF-камеры: вещание в своей сети + опрос по адресам подсети.
+
+    Камеры за роутером (другая подсеть) на вещание не отвечают - для них
+    опрашиваем адреса подсети по одному, они отвечают и на такие запросы.
+    """
     probe = (
         '<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" '
         'xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" '
@@ -219,33 +260,81 @@ def discover(wait=2.5):
         '<w:Action e:mustUnderstand="true">http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action>'
         "</e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>"
     ).encode()
-    locals_ = {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)} - {"127.0.0.1"}
+    try:
+        addresses = {a[4][0] for a in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)} - {"127.0.0.1"}
+    except OSError:
+        addresses = set()
+    local = local_ipv4()
+    if local:
+        addresses.add(local)
     sockets = []
-    for local in locals_:  # шлём с каждой сетевой карты: иначе Windows выберет не ту (например, VirtualBox)
+    for address in addresses:  # шлём с каждой сетевой карты: иначе Windows выберет не ту (например, VirtualBox)
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.bind((local, 0))
-            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(local))
+            s.bind((address, 0))
+            s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
             s.settimeout(0.2)
             s.sendto(probe, ("239.255.255.250", 3702))
             sockets.append(s)
         except OSError:
             pass
+
+    prefixes = set()
+    user_prefix = None
+    if subnet:
+        parts = subnet.replace(",", ".").replace(" ", "").strip(".").split(".")
+        if len(parts) >= 3 and all(p.isdigit() for p in parts[:3]):
+            user_prefix = ".".join(parts[:3])
+            prefixes.add(user_prefix)
+    local_prefixes = {address.rsplit(".", 1)[0] for address in addresses}
+    prefixes |= local_prefixes
+    if not user_prefix or user_prefix in local_prefixes:
+        prefixes |= {"192.168.0", "192.168.1", "192.168.2", "192.168.31", "10.0.0"}
+
     found = {}
-    end = time.time() + wait
-    while time.time() < end:
-        for s in sockets:
+    unicast = None
+
+    def sweep():
+        for prefix in prefixes:
+            for host in range(1, 255):
+                try:
+                    unicast.sendto(probe, (f"{prefix}.{host}", 3702))
+                except OSError:
+                    continue
+                if host % 20 == 0:
+                    time.sleep(0.001)
+
+    try:
+        unicast = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            unicast.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+        except OSError:
+            pass
+        unicast.settimeout(0.05)
+        sweep()
+        unicast.settimeout(0.2)
+        end = time.time() + wait
+        resent = False
+        while time.time() < end:
+            if not resent and time.time() > end - wait / 2:
+                resent = True
+                sweep()
+            for s in sockets:
+                try:
+                    data, _ = s.recvfrom(65535)
+                except OSError:
+                    continue
+                _discover_parse(data, found)
             try:
-                data, _ = s.recvfrom(65535)
+                data, _ = unicast.recvfrom(65535)
+                _discover_parse(data, found)
             except OSError:
-                continue
-            m = re.search(rb"XAddrs>([^<]+)<", data)
-            for addr in (m[1].decode(errors="replace").split() if m else []):
-                u = urlsplit(addr)
-                if u.hostname and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", u.hostname):
-                    found.setdefault(u.hostname, u.port or 80)
-    for s in sockets:
-        s.close()
+                pass
+    finally:
+        for s in sockets:
+            s.close()
+        if unicast is not None:
+            unicast.close()
     return found
 
 
@@ -562,7 +651,8 @@ class Stream(threading.Thread):
                     img = frames[-1].to_ndarray(format="bgr24")
                     with self.lock:
                         self.frame, self.seq = img, self.seq + 1
-                    self._check_motion(img)
+                    if self.motion_on:
+                        self._check_motion(img)
                 self._record(packet, video)
             else:
                 self.status = "поток прервался"
@@ -573,7 +663,7 @@ class Stream(threading.Thread):
 
     def _check_motion(self, img):
         self._frames += 1
-        if not self.motion_on or self._frames % 3:
+        if not self.motion_on or self._frames % 5:
             return
         small = cv2.resize(img, (160, 90), interpolation=cv2.INTER_AREA)
         gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (5, 5), 0)[MOTION_CLOCK_ROWS:]  # без часов
@@ -637,7 +727,456 @@ class Camera:
         self.mux = AudioMux(audio) if audio else None
         self.sound_on = False
         self.info = None
+        self.ptz = None   # есть ли поворот (узнаём в фоне: Onvif.nodes)
         self.ptz_quiet_until = 0.0
+
+
+# ---------------------------------------------------------------- архив на карте камеры (DVRIP)
+
+def _parse_time(text):
+    try:
+        return datetime.datetime.strptime(str(text), "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_when(date_text, time_text=""):
+    """Дата/время из полей ввода: 21.11.2026 13:00, 2026-11-21 13:00 и т.п."""
+    text = f"{str(date_text).strip()} {str(time_text).strip()}".strip()
+    for fmt in ("%d.%m.%Y %H:%M:%S", "%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
+                "%d.%m.%Y", "%Y-%m-%d"):
+        try:
+            return datetime.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _file_tags(file):
+    return re.findall(r"\[([A-Za-z])\]", str(file.get("FileName", "")))
+
+
+def _xmmd5(password):
+    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    digest = hashlib.md5(password.encode("utf-8")).digest()
+    return "".join(alphabet[(a + b) % len(alphabet)] for a, b in zip(digest[0::2], digest[1::2]))[:8]
+
+
+def _read_all(file, size):
+    data = file.read(size)
+    while len(data) < size:
+        chunk = file.read(size - len(data))
+        if not chunk:
+            raise OSError("соединение закрыто")
+        data += chunk
+    return data
+
+
+def _dvr_json(text):
+    return json.JSONDecoder().raw_decode(text.replace("\x00", "").lstrip())[0]
+
+
+class DvripError(Exception):
+    pass
+
+
+class Dvrip:
+    """Мини-клиент архива Xiongmai (DVRIP, порт 34567): вход, список файлов, воспроизведение."""
+
+    def __init__(self, host, user, password):
+        self.host, self.user, self.password = host, user, password
+        self.sock = socket.create_connection((host, DVRIP_PORT), timeout=8)
+        self.sock.settimeout(10)
+        self.io = self.sock.makefile("rwb", buffering=0)
+        self.session, self.number = 0, 0
+        self.lock = threading.Lock()
+        self.login()
+
+    def _send(self, kind, body):
+        payload = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+        with self.lock:
+            self.number += 2
+            self.io.write(DVRIP_HEADER.pack(0xFF, 0x01, self.session, self.number, 0, 0, kind, len(payload)) + payload)
+
+    def _recv(self, kind):
+        while True:
+            magic, version, session, number, channel, fragment, ptype, length = DVRIP_HEADER.unpack(
+                _read_all(self.io, DVRIP_HEADER.size))
+            payload = _read_all(self.io, length) if length else b""
+            if ptype == kind:
+                return _dvr_json(payload.decode("utf-8", "replace"))
+
+    def login(self):
+        last = None
+        for digest in (_xmmd5(self.password), hashlib.md5(self.password.encode("utf-8")).hexdigest()):
+            self.session, self.number = 0, 0
+            self._send(1000, {"EncryptType": "MD5", "LoginType": "DVRIP-Web",
+                              "PassWord": digest, "UserName": self.user})
+            reply = self._recv(1001)
+            if reply.get("Ret") == 100:
+                self.session = int(str(reply["SessionID"]), 16)
+                return
+            last = reply.get("Ret")
+            if last in (205, 206):
+                break
+        self.close()
+        raise DvripError(f"камера не пустила в архив (Ret {last}: {DVRIP_CODES.get(last, 'ошибка')})")
+
+    def files(self, start, end):
+        """Список файлов за период; камера отдаёт максимум 64 за раз - дочитываем страницами."""
+        result, begin = [], start
+        while True:
+            self._send(1440, {"Name": "OPFileQuery", "SessionID": f"0x{self.session:08X}",
+                              "OPFileQuery": {"BeginTime": begin.strftime("%Y-%m-%d %H:%M:%S"),
+                                              "EndTime": end.strftime("%Y-%m-%d %H:%M:%S"),
+                                              "Channel": 0, "StreamType": 0, "Type": "h264", "Event": "*"}})
+            reply = self._recv(1441)
+            chunk = reply.get("OPFileQuery") or []
+            if not chunk:
+                break
+            seen = {f.get("FileName") for f in result}
+            fresh = [f for f in chunk if f.get("FileName") not in seen]
+            result.extend(fresh)
+            ends = [_parse_time(f.get("EndTime")) for f in chunk]
+            last_end = max((e for e in ends if e is not None), default=None)
+            if not fresh or last_end is None or last_end + datetime.timedelta(seconds=1) >= end:
+                break
+            begin = last_end + datetime.timedelta(seconds=1)
+        return result
+
+    def start_stream(self, data_sock, begin, end, name=None, action="Start"):
+        """Старт воспроизведения: команда в контрольное соединение, claim в отдельное."""
+        playback = {"Action": action, "Parameter": {"TransMode": "TCP"},
+                    "StartTime": begin.strftime("%Y-%m-%d %H:%M:%S"),
+                    "EndTime": end.strftime("%Y-%m-%d %H:%M:%S")}
+        if name:
+            playback["Parameter"]["FileName"] = name
+        body = {"Name": "OPPlayBack", "SessionID": f"0x{self.session:08X}", "OPPlayBack": playback}
+        self._send(1420, body)
+        payload = json.dumps(body).encode("utf-8")
+        data_sock.sendall(DVRIP_HEADER.pack(0xFF, 0x01, self.session, 0, 0, 0, 1424, len(payload)) + payload)
+        return data_sock.makefile("rb", buffering=0)
+
+    def stop_playback(self):
+        try:
+            self._send(1420, {"Name": "OPPlayBack", "SessionID": f"0x{self.session:08X}",
+                              "OPPlayBack": {"Action": "Stop"}})
+        except (OSError, DvripError):
+            pass
+
+    def close(self):
+        try:
+            self.io.close()
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class ArchivePlayback(threading.Thread):
+    """Смотрит запись прямо с камеры: поток H.264/H.265 -> кадры для окна архива."""
+
+    def __init__(self, host, user, password, begin, end, on_status, dv=None):
+        super().__init__(daemon=True)
+        self.host, self.user, self.password = host, user, password
+        self.begin, self.end = begin, end
+        self.on_status = on_status
+        self.frame, self.seq = None, 0
+        self.when = begin
+        self.lock = threading.Lock()
+        self.running = True
+        self.codec_name = None
+        self.sock = self.stream_io = None
+        self.dv = dv
+        self.own = dv is None
+
+    def get(self):
+        with self.lock:
+            return self.frame, self.seq, self.when
+
+    def stop(self):
+        self.running = False
+        if self.own and self.dv is not None:
+            try:
+                self.dv.stop_playback()
+            except (OSError, DvripError):
+                pass
+        for handle in (self.stream_io, self.sock):
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _codec(first):
+        index = first.find(b"\x00\x00\x00\x01")
+        if index >= 0 and index + 4 < len(first) and first[index + 4] in (0x40, 0x42, 0x44, 0x26, 0x28):
+            return "hevc"
+        return "h264"
+
+    def run(self):
+        codec = None
+        try:
+            if self.dv is None:
+                self.dv = Dvrip(self.host, self.user, self.password)
+                try:   # вдруг на камере висит прошлая сессия воспроизведения
+                    self.dv.stop_playback()
+                except (OSError, DvripError):
+                    pass
+                time.sleep(0.3)
+            self.sock = socket.create_connection((self.host, DVRIP_PORT), timeout=10)
+            self.sock.settimeout(8)
+            self.stream_io = self.dv.start_stream(self.sock, self.begin, self.end)
+            pending = b""
+            while self.running:
+                head = _read_all(self.stream_io, DVRIP_HEADER.size)
+                _, _, _, _, _, _, ptype, length = DVRIP_HEADER.unpack(head)
+                payload = _read_all(self.stream_io, length) if length else b""
+                if ptype not in (1422, 1426) or not payload:
+                    continue
+                if codec is None:
+                    # в начале потока служебный заголовок (16 байт), но при старте
+                    # с середины файла его может не быть - ищем первый start code
+                    pending += payload
+                    index = pending.find(b"\x00\x00\x00\x01")
+                    if index < 0:
+                        if len(pending) > 1_000_000:
+                            pending = b""
+                        continue
+                    data = pending[index:]
+                    pending = b""
+                    self.codec_name = self._codec(data)
+                    codec = av.CodecContext.create(self.codec_name, "r")
+                else:
+                    data = payload
+                try:
+                    for packet in codec.parse(data):
+                        for frame in codec.decode(packet):
+                            image = frame.to_ndarray(format="bgr24")
+                            with self.lock:
+                                self.frame = image
+                                self.seq += 1
+                                self.when = self.begin + datetime.timedelta(seconds=float(frame.time or 0))
+                except av.error.InvalidDataError:
+                    continue   # первый неполный кадр после перемотки - не повод падать
+        except socket.timeout:
+            if self.running:
+                self.on_status("конец записи")
+        except Exception as error:
+            if self.running:
+                self.on_status(f"архив: {error}")
+        finally:
+            self.running = False
+            for handle in (self.stream_io, self.sock):
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+            if self.own and self.dv is not None:
+                try:
+                    self.dv.stop_playback()
+                except (OSError, DvripError):
+                    pass
+                self.dv.close()
+
+
+# ---------------------------------------------------------------- архив CAM720 / TUTK
+
+def _cam720_dir():
+    for d in TUTK_DLL_DIRS:
+        if (d / "IOTCAPIs.dll").exists() and (d / "AVAPIs.dll").exists():
+            return d
+    return None
+
+
+def _cam720_decrypt(b64_text):
+    if not b64_text:
+        return ""
+    try:
+        ct = base64.b64decode(b64_text)
+        bcrypt = ctypes.windll.bcrypt
+        alg = ctypes.c_void_p()
+        if bcrypt.BCryptOpenAlgorithmProvider(ctypes.byref(alg), "AES", None, 0) != 0:
+            return ""
+        try:
+            mode = "ChainingModeECB".encode("utf-16-le") + b"\x00\x00"
+            bcrypt.BCryptSetProperty(alg, "ChainingMode", mode, len(mode), 0)
+            hkey = ctypes.c_void_p()
+            key = b"12312zczxczxcxzx"
+            if bcrypt.BCryptGenerateSymmetricKey(alg, ctypes.byref(hkey), None, 0, key, len(key), 0) != 0:
+                return ""
+            try:
+                out = ctypes.create_string_buffer(len(ct))
+                cb = ctypes.c_ulong()
+                if bcrypt.BCryptDecrypt(hkey, ct, len(ct), None, None, 0, out, len(ct), ctypes.byref(cb), 0) != 0:
+                    return ""
+                return out.raw[:cb.value].rstrip(b"\x00").decode("utf-8", "replace")
+            finally:
+                bcrypt.BCryptDestroyKey(hkey)
+        finally:
+            bcrypt.BCryptCloseAlgorithmProvider(alg, 0)
+    except Exception:
+        return ""
+
+
+def _cam720_device_info(host):
+    """Читает UID и пароль TUTK из кэша CAM720VmsTools для указанного IP (если есть)."""
+    d = _cam720_dir()
+    if d is None:
+        return None
+    cache = d / "appConfigure" / "DeviceMessage" / "LanDeviceListCache.json"
+    try:
+        items = json.loads(cache.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    for item in items:
+        if item.get("ip") == host and item.get("uid"):
+            return {
+                "uid": item["uid"],
+                "user": _cam720_decrypt(item.get("account", "")) or "admin",
+                "password": _cam720_decrypt(item.get("pwd", "")),
+            }
+    return None
+
+
+def _tutk_run(args, timeout=15):
+    dll_dir = _cam720_dir()
+    if dll_dir is None or not TUTK_BRIDGE.exists():
+        raise DvripError("нет tutk_bridge.exe или CAM720VmsTools")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.run(
+        [str(TUTK_BRIDGE), str(dll_dir), *args],
+        capture_output=True, text=True, timeout=timeout, creationflags=flags
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip() or f"код {proc.returncode}"
+        raise DvripError(f"TUTK: {err}")
+    return proc.stdout
+
+
+def tutk_discover_uid(host):
+    for line in _tutk_run(["discover"], timeout=8).splitlines():
+        parts = line.strip().split("\t")
+        if len(parts) >= 2 and parts[1] == host:
+            return parts[0]
+    return None
+
+
+def tutk_files(uid, user, password, start, end):
+    """Список записей с камеры CAM720/JA-A1K за период [start, end] через TUTK."""
+    day = start.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_day = end.replace(hour=0, minute=0, second=0, microsecond=0)
+    result = []
+    seen = set()
+    while day <= end_day:
+        ts = int(day.timestamp())
+        out = _tutk_run(["list", uid, user, password, str(ts)], timeout=20)
+        for line in out.splitlines():
+            parts = line.strip().split("\t")
+            if len(parts) < 2:
+                continue
+            try:
+                rts = int(parts[0])
+                dur = int(parts[1])
+            except ValueError:
+                continue
+            if rts in seen or dur <= 0:
+                continue
+            seen.add(rts)
+            b = datetime.datetime.fromtimestamp(rts)
+            e = b + datetime.timedelta(seconds=dur)
+            if e < start or b > end:
+                continue
+            result.append({
+                "BeginTime": b.strftime("%Y-%m-%d %H:%M:%S"),
+                "EndTime": e.strftime("%Y-%m-%d %H:%M:%S"),
+                "FileName": f"[R]tutk_{rts}",
+                "tutk_ts": rts,
+                "tutk_dur": dur,
+            })
+        day += datetime.timedelta(days=1)
+    result.sort(key=lambda f: f["BeginTime"])
+    return result
+
+
+class TutkPlayback(threading.Thread):
+    """Воспроизведение архива с камеры CAM720/JA-A1K через tutk_bridge.exe."""
+
+    def __init__(self, uid, user, password, begin, end, on_status, channel=0):
+        super().__init__(daemon=True)
+        self.uid, self.user, self.password = uid, user, password
+        self.begin, self.end = begin, end
+        self.on_status = on_status
+        self.channel = channel
+        self.frame, self.seq = None, 0
+        self.when = begin
+        self.lock = threading.Lock()
+        self.running = True
+        self.proc = None
+
+    def get(self):
+        with self.lock:
+            return self.frame, self.seq, self.when
+
+    def stop(self):
+        self.running = False
+        proc, self.proc = self.proc, None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+    def run(self):
+        dll_dir = _cam720_dir()
+        if dll_dir is None or not TUTK_BRIDGE.exists():
+            if self.running:
+                self.on_status("архив: нет tutk_bridge.exe или CAM720VmsTools")
+            return
+        try:
+            ts = int(self.begin.timestamp())
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self.proc = subprocess.Popen(
+                [str(TUTK_BRIDGE), str(dll_dir), "play", self.uid, self.user, self.password,
+                 str(ts), str(self.channel)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
+            )
+            codec = av.CodecContext.create("h264", "r")
+            stdout = self.proc.stdout
+            hdr_struct = struct.Struct("<III")
+            pts0 = None
+            while self.running:
+                hdr = stdout.read(12)
+                if len(hdr) < 12:
+                    break
+                size, pts, _key = hdr_struct.unpack(hdr)
+                if size <= 0 or size > 4_000_000:
+                    break
+                data = _read_all(stdout, size)
+                if pts0 is None and pts > 0:
+                    pts0 = pts
+                try:
+                    for packet in codec.parse(data):
+                        for frame in codec.decode(packet):
+                            image = frame.to_ndarray(format="bgr24")
+                            cur_when = (self.begin + datetime.timedelta(seconds=max(0, pts - pts0))
+                                        if pts0 and pts >= pts0 else self.begin)
+                            with self.lock:
+                                self.frame = image
+                                self.seq += 1
+                                self.when = cur_when
+                except av.error.InvalidDataError:
+                    continue
+        except Exception as error:
+            if self.running:
+                self.on_status(f"архив: {error}")
+        finally:
+            self.running = False
+            self.stop()
 
 
 # ---------------------------------------------------------------- окно
@@ -671,7 +1210,7 @@ class Tile:
         self.title = stream.name + (suffix[part] if suffix else "")
         self.moving_from = None
         c = self.canvas = tk.Canvas(app.video, bg="black", width=320, height=180, cursor="crosshair",
-                                    highlightthickness=2, highlightbackground="black")
+                                    takefocus=True, highlightthickness=2, highlightbackground="black")
         self.image_item = c.create_image(0, 0, anchor="nw")
         self.photo = None
         self.roi = [0.0, 0.0, 1.0, 1.0]
@@ -759,13 +1298,17 @@ class Tile:
         # Подписи: имя внизу слева, значки справа сверху - часы камеры (слева сверху) не закрываем
         ox, oy, dw, dh = self.view or (0, 0, cw, ch)
         s = self.stream
-        self._set_label(self.name_lbl, c, ox + 8, oy + dh - 6, self.title + (f"  [{s.status}]" if s.status else ""))
+        mark = "  ·  управление" if self.app.selected is self else ""
+        self._set_label(self.name_lbl, c, ox + 8, oy + dh - 6,
+                        self.title + mark + (f"  [{s.status}]" if s.status else ""))
         zoom = 1 / (self.roi[2] - self.roi[0])
         moving = s.motion_on and time.time() - s.motion_at < MOTION_BADGE
         badges = ["● ЗАПИСЬ" if s.rec_path else "",
                   "● ДВИЖЕНИЕ" if moving else "",
                   "♪ ЗВУК" if s.camera.sound_on else "",
-                  "  ".join(t for t in ("HD" if s.hd else "", f"×{zoom:.1f}" if zoom > 1.01 else "") if t)]
+                  "  ".join(t for t in ("PTZ" if s.camera.ptz else "",
+                                        "HD" if s.hd else "",
+                                        f"×{zoom:.1f}" if zoom > 1.01 else "") if t)]
         y = oy + 6
         for pair, text in zip(self.badge_lbls, badges):
             self._set_label(pair, c, ox + dw - 8, y, text)
@@ -1045,8 +1588,13 @@ class SettingsDialog(tk.Toplevel):
 
         self.refresh_cams(select=0 if self.cams else None)
         self.after(100, self.poll)
-        self.grab_set()
-        self.focus_set()
+        # без grab: окно настроек не блокирует главное окно, даже если окажется позади
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(400, lambda: self.winfo_exists() and self.attributes("-topmost", False))
+        self.focus_force()
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
 
     @staticmethod
     def listbox(parent, **kw):
@@ -1142,7 +1690,7 @@ class SettingsDialog(tk.Toplevel):
 
     def discover(self):
         self.commit()
-        self.run_bg("Ищу камеры в сети (3 секунды)...", discover, self.discovered)
+        self.run_bg("Ищу камеры в сети (несколько секунд)...", discover, self.discovered)
 
     def discovered(self, found):
         known = {c.get("host") for c in self.cams}
@@ -1151,7 +1699,9 @@ class SettingsDialog(tk.Toplevel):
             self.cams.append({"name": f"Камера {host}", "host": host, "onvif_port": found[host],
                               "user": self.default_user(), "password": "", "streams": []})
         if not found:
-            self.say("Камеры не ответили. Добавь камеру по IP-адресу: его видно в приложении камеры или в роутере.",
+            self.say("Камеры не ответили. Проверил свою сеть и типовые подсети "
+                     "(192.168.0, 192.168.1, 192.168.2, 192.168.31, 10.0.0). "
+                     "Можно добавить камеру вручную - кнопка «Добавить по IP-адресу».",
                      error=True)
             return
         self.refresh_cams(select=len(self.cams) - len(new) if new else None)
@@ -1285,6 +1835,26 @@ class App:
         self.selected = None
         self.settings = None
         self.mask_tile = None   # квадрат, на котором сейчас рисуют маску движения
+        # архив на карте камеры
+        self.archive_visible = False
+        self.archive_cam = None
+        self.archive_files = []
+        self.archive_t0 = self.archive_t1 = None
+        self.archive_play = None
+        self.archive_playing = False
+        self.archive_seq = -1
+        self.archive_time = None
+        self.archive_job = None
+        self.archive_start_job = None
+        self.archive_photo = None
+        self.archive_restarts = 0
+        self.archive_loading = False
+        self.archive_loading_at = 0.0
+        self.archive_loading_item = None
+        self.archive_seek_job = None
+        self.archive_retry_job = None
+        self.arch_dvrip = None
+        self.archive_retry = 0
 
         self.build_ui()
         self.load_cameras()
@@ -1295,12 +1865,12 @@ class App:
 
         root.bind_all("<KeyPress>", self.on_key)
         root.bind_all("<KeyRelease>", self.on_key_release)
-        root.bind("<FocusOut>", lambda e: self.ptz_release(now=True))
+        root.bind("<FocusOut>", self.on_focus_out)
         root.bind("<FocusIn>", lambda e: root.title("LiteCam"))
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(TICK_MS, self.tick)
         if not self.cameras:
-            root.after(300, self.open_settings)
+            self.set_status("Камер пока нет - нажми «Камеры…» вверху слева, чтобы добавить")
 
     # ------------------------------------------------ камеры
     def load_cameras(self):
@@ -1314,11 +1884,13 @@ class App:
         else:
             self.empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
         self.build_motion_list()
+        self.fill_archive_list()
         self.apply_motion()
         for s in self.streams:
             s.start()
         for c in self.cameras:
             self.worker.submit(c.onvif.info, done=lambda info, c=c: self.set_info(c, info))
+            self.worker.submit(self.check_ptz, c, done=lambda ok, c=c: self.set_ptz(c, ok))
         self.solo = None
         self.apply_layout()
         self.update_info()
@@ -1389,6 +1961,8 @@ class App:
                                 "Менять: панель «Управление» → «Расположение».")
 
     def unload_cameras(self):
+        if self.archive_visible:
+            self.close_archive()
         self.remember_hd()
         for s in self.streams:
             s.audio_out = None
@@ -1412,6 +1986,7 @@ class App:
     def open_settings(self):
         if self.settings is not None and self.settings.winfo_exists():
             self.settings.lift()
+            self.settings.focus_force()
             return
         self.settings = SettingsDialog(self)
 
@@ -1441,6 +2016,7 @@ class App:
         style.configure("TNotebook.Tab", background=PANEL, foreground=MUTED, padding=(10, 4))
         style.map("TNotebook.Tab", background=[("selected", BG)], foreground=[("selected", FG)])
         style.configure("Horizontal.TScale", background=PANEL)
+        style.configure("Eye.TButton", font=("Segoe UI Emoji", 10), padding=(2, 0))
 
         root.rowconfigure(1, weight=1)
         root.columnconfigure(0, weight=1)
@@ -1448,6 +2024,7 @@ class App:
         bar = self.bar = ttk.Frame(root, padding=(6, 4))
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
         ttk.Button(bar, text="Камеры…", command=self.open_settings).pack(side="left", padx=2)
+        ttk.Button(bar, text="Архив", command=self.open_archive_button).pack(side="left", padx=2)
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=8)
         self.sound_btn = ttk.Button(bar, text="♪ Звук (M)", command=self.toggle_sound)
         self.sound_btn.pack(side="left", padx=2)
@@ -1475,17 +2052,24 @@ class App:
         self.empty_lbl = ttk.Label(self.video, justify="center", background="black", foreground=MUTED,
                                    font=("Segoe UI", 12),
                                    text="Камер пока нет.\nНажми «Камеры…» вверху слева, затем «Найти камеры в сети».")
+        self.build_archive_view()
 
         self.panel = ttk.Notebook(root)
         self.build_control_tab()
         self.build_motion_tab()
         self.build_image_tab()
         self.build_camera_tab()
-        self.panel.select(min(int(self.ui.get("tab", 0)), 3))
+        self.build_archive_tab()
+        self.panel.select(min(int(self.ui.get("tab", 0)), 4))
         # Notebook не учитывает ширину ярлыков вкладок - иначе последняя обрезается
         font = tkfont.Font(family="Segoe UI", size=9)
         tabs = sum(font.measure(self.panel.tab(t, "text")) + 26 for t in self.panel.tabs())
         self.panel.configure(width=max(tabs, 250))
+        # ttk.Notebook сам перехватывает стрелки, когда у него фокус (переключает вкладки).
+        # У нас стрелки - поворот камеры, поэтому обрабатываем их на панели и гасим событие.
+        for seq in ("Left", "Right", "Up", "Down"):
+            self.panel.bind(f"<{seq}>", lambda e: self.panel_key(e, True))
+            self.panel.bind(f"<KeyRelease-{seq}>", lambda e: self.panel_key(e, False))
 
         self.status = ttk.Label(root, style="Muted.TLabel", padding=(8, 3),
                                 text="Мышь: рамка - увеличить, колесо - зум, правая кнопка - сброс, двойной клик - один поток. "
@@ -1729,6 +2313,8 @@ class App:
 
     def toggle_solo(self, tile):
         self.solo = None if self.solo is tile else tile
+        if self.solo is not None:
+            self.select(tile)   # управляем той камерой, которую развернули, а не прежней
         self.apply_layout()
 
     def show_panel(self, visible):
@@ -1757,6 +2343,13 @@ class App:
         if self.selected is not tile:
             self.selected = tile
             self.update_info()
+            self.set_status(f"Управление: {tile.title}" +
+                            ("" if tile.camera.ptz is not False else " (поворот недоступен)"))
+        # фокус на видео: иначе стрелки достаются панели, а не камере
+        try:
+            tile.canvas.focus_set()
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------ главный цикл
     def tick(self):
@@ -1767,9 +2360,10 @@ class App:
                 break
             except Exception as e:
                 self.set_status(f"Ошибка: {e}", error=True)
-        for t in self.tiles:
-            if t.canvas.winfo_ismapped():
-                t.update()
+        if not self.archive_visible:
+            for t in self.tiles:
+                if t.canvas.winfo_ismapped():
+                    t.update()
         self.check_motion()
         self.auto_split()
         if self.selected:
@@ -1818,6 +2412,20 @@ class App:
     def on_key(self, e):
         if isinstance(e.widget, (tk.Entry, ttk.Entry)) or (
                 isinstance(e.widget, tk.Misc) and e.widget.winfo_toplevel() is not self.root):
+            return
+        if self.archive_visible:
+            if e.keycode == VK_ESC:
+                self.close_archive()
+            elif e.keycode == VK_LEFT:
+                self.archive_jump(-1)
+            elif e.keycode == VK_RIGHT:
+                self.archive_jump(1)
+            elif e.keycode == 33:      # PageUp
+                self.archive_jump(-5)
+            elif e.keycode == 34:      # PageDown
+                self.archive_jump(5)
+            elif e.keycode == 32:      # пробел
+                self.archive_toggle()
             return
         k = e.keycode
         arrows = {VK_LEFT: (-1, 0), VK_RIGHT: (1, 0), VK_UP: (0, -1), VK_DOWN: (0, 1)}
@@ -1870,14 +2478,41 @@ class App:
         if e.keycode in (VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, *VK_PLUS, *VK_MINUS):
             self.ptz_release()
 
+    def on_focus_out(self, e):
+        """Фокус ушёл из окна - останавливаем камеру. Переход фокуса внутри окна не трогаем."""
+        try:
+            inside = self.root.focus_get() is not None
+        except (KeyError, tk.TclError):
+            inside = False
+        if not inside:
+            self.ptz_release(now=True)
+
     # ------------------------------------------------ поворот камеры
+    def panel_key(self, e, press):
+        """Стрелка, когда фокус на панели: для нас это поворот, а не переключение вкладок."""
+        arrows = {VK_LEFT: (-1, 0), VK_RIGHT: (1, 0), VK_UP: (0, 1), VK_DOWN: (0, -1)}
+        d = arrows.get(e.keycode)
+        if d:
+            if press:
+                self.ptz_press(d[0], d[1], 0)
+            else:
+                self.ptz_release()
+        return "break"
+
     def ptz_press(self, dx, dy, dz):
         if not self.selected:
             return
+        cam = self.selected.camera
+        if cam.ptz is False:
+            self.set_status(f"{cam.name}: поворот недоступен (нет PTZ или неверный логин/пароль)", error=True)
+            return
+        try:
+            self.selected.canvas.focus_set()
+        except tk.TclError:
+            pass
         if self.ptz_stop_job:
             self.root.after_cancel(self.ptz_stop_job)
             self.ptz_stop_job = None
-        cam = self.selected.camera
         direction = (dx, dy, dz)
         if direction == self.ptz_dir and cam is self.ptz_cam:
             return
@@ -1942,12 +2577,26 @@ class App:
         camera.info = info
         self.update_info()
 
+    @staticmethod
+    def check_ptz(camera):
+        """Спрашиваем камеру про поворот - в фоновом потоке и без Tk."""
+        try:
+            return bool(camera.onvif.nodes())
+        except OnvifError:
+            return False
+
+    def set_ptz(self, camera, ok):
+        camera.ptz = bool(ok)
+        self.update_info()
+
     def update_info(self):
         if not self.selected:
             self.info_lbl.configure(text="Камер нет")
             return
         cam = self.selected.camera
         text = f"{cam.name}\nАдрес: {cam.onvif.host}"
+        if cam.ptz is not None:
+            text += "  ·  поворот: " + ("есть" if cam.ptz else "нет")
         if cam.info:
             text += f"\nМодель: {cam.info['Model']}\nПрошивка: {cam.info['FirmwareVersion']}"
         self.info_lbl.configure(text=text)
@@ -2005,6 +2654,692 @@ class App:
         path.mkdir(exist_ok=True)
         os.startfile(path)
 
+    # ------------------------------------------------ архив на карте камеры
+    def build_archive_view(self):
+        """Наложение поверх живого видео: шкала и просмотр записи прямо с камеры."""
+        frame = self.archive_frame = tk.Frame(self.video, bg=BG)
+        top = ttk.Frame(frame)
+        top.pack(fill="x", padx=6, pady=(6, 2))
+        ttk.Button(top, text="← Назад к выбору", command=self.close_archive).pack(side="left")
+        self.arch_title = ttk.Label(top, text="Архив", font=("Segoe UI", 11, "bold"))
+        self.arch_title.pack(side="left", padx=10)
+        self.arch_pause_btn = ttk.Button(top, text="▶ Смотреть", width=12, command=self.archive_toggle)
+        self.arch_pause_btn.pack(side="right")
+        ttk.Button(top, text="Скачать кусок", command=self.archive_download).pack(side="right", padx=6)
+        ttk.Button(top, text="Обновить", command=self.archive_reload).pack(side="right", padx=6)
+        self.arch_range_lbl = ttk.Label(top, text="", style="Muted.TLabel")
+        self.arch_range_lbl.pack(side="right", padx=10)
+
+        self.arch_canvas = tk.Canvas(frame, bg="black", highlightthickness=0)
+        self.arch_canvas.pack(fill="both", expand=True, padx=6, pady=2)
+        self.arch_image = self.arch_canvas.create_image(0, 0, anchor="nw")
+        nav = ttk.Frame(frame)
+        nav.pack(fill="x", padx=6, pady=(0, 2))
+        ttk.Label(nav, text="Перемотка:", style="Muted.TLabel").pack(side="left", padx=(0, 6))
+        for text, minutes in (("−5 мин", -5), ("−1 мин", -1), ("+1 мин", 1), ("+5 мин", 5)):
+            ttk.Button(nav, text=text, width=7,
+                       command=lambda m=minutes: self.archive_jump(m)).pack(side="left", padx=2)
+        ttk.Button(nav, text="→ движение", width=12,
+                   command=self.archive_next_motion).pack(side="left", padx=(10, 0))
+        ttk.Label(nav, text="(или ←/→ — 1 мин, PgUp/PgDn — 5 мин, пробел — пауза)",
+                  style="Muted.TLabel").pack(side="left", padx=(12, 0))
+        self.arch_timeline = tk.Canvas(frame, height=78, bg="#101113", highlightthickness=0, cursor="hand2")
+        self.arch_timeline.pack(fill="x", padx=6, pady=(2, 0))
+        self.arch_timeline.bind("<Button-1>", self.archive_seek)
+        self.arch_timeline.bind("<B1-Motion>", self.archive_seek)
+        self.arch_timeline.bind("<ButtonRelease-1>", self.archive_seek_done)
+        self.arch_timeline.bind("<Configure>", lambda e: self.archive_visible and self.archive_draw_timeline())
+        self.arch_canvas.bind("<Configure>", lambda e: self.archive_place_loading())
+        bottom = ttk.Frame(frame)
+        bottom.pack(fill="x", padx=6, pady=(2, 6))
+        self.arch_status_lbl = ttk.Label(bottom, style="Muted.TLabel", text="")
+        self.arch_status_lbl.pack(side="left")
+        self.arch_legend = ttk.Frame(bottom)
+        self.arch_legend.pack(side="right")
+        self.archive_loading_item = None
+        self.arch_playhead = None
+
+    def build_archive_tab(self):
+        tab = ttk.Frame(self.panel, padding=8)
+        self.panel.add(tab, text="Архив")
+        ttk.Label(tab, text="Камера:").pack(anchor="w")
+        self.arch_list = tk.Listbox(tab, height=6, exportselection=False, activestyle="none",
+                                    bg=PANEL, fg=FG, selectbackground=ACCENT, selectforeground="white",
+                                    highlightthickness=0, borderwidth=0)
+        self.arch_list.pack(fill="x")
+        self.arch_list.bind("<<ListboxSelect>>", self.archive_pick)
+
+        credentials = ttk.Frame(tab)
+        credentials.pack(fill="x", pady=(8, 0))
+        ttk.Label(credentials, text="Логин", style="Muted.TLabel", width=7).grid(row=0, column=0, sticky="w")
+        self.arch_user = tk.StringVar(value="admin")
+        ttk.Entry(credentials, textvariable=self.arch_user, width=12).grid(row=0, column=1, columnspan=2, sticky="ew")
+        ttk.Label(credentials, text="Пароль", style="Muted.TLabel", width=7).grid(row=1, column=0, sticky="w", pady=(2, 0))
+        self.arch_pass = tk.StringVar()
+        self.arch_pass_entry = ttk.Entry(credentials, textvariable=self.arch_pass, width=12, show="•")
+        self.arch_pass_entry.grid(row=1, column=1, sticky="ew", pady=(2, 0))
+        self.arch_show_pass = False
+        ttk.Button(credentials, text="👁", width=3, style="Eye.TButton",
+                   command=self.archive_toggle_password).grid(row=1, column=2, padx=(4, 0), pady=(2, 0))
+        credentials.columnconfigure(1, weight=1)
+
+        saved = self.ui.get("archive_range")
+        now = datetime.datetime.now()
+        if isinstance(saved, list) and len(saved) == 4:
+            from_date, from_time, to_date, to_time = saved
+        else:
+            edge = now - datetime.timedelta(hours=6)
+            from_date, from_time = edge.strftime("%d.%m.%Y"), edge.strftime("%H:%M")
+            to_date, to_time = now.strftime("%d.%m.%Y"), now.strftime("%H:%M")
+        self.arch_from_date = tk.StringVar(value=from_date)
+        self.arch_from_time = tk.StringVar(value=from_time)
+        self.arch_to_date = tk.StringVar(value=to_date)
+        self.arch_to_time = tk.StringVar(value=to_time)
+
+        period = ttk.Labelframe(tab, text="Период записи", padding=6)
+        period.pack(fill="x", pady=(8, 0))
+        ttk.Label(period, text="С", style="Muted.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Entry(period, textvariable=self.arch_from_date, width=10).grid(row=0, column=1, padx=(4, 2))
+        ttk.Entry(period, textvariable=self.arch_from_time, width=6).grid(row=0, column=2)
+        ttk.Label(period, text="До", style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(2, 0))
+        ttk.Entry(period, textvariable=self.arch_to_date, width=10).grid(row=1, column=1, padx=(4, 2), pady=(2, 0))
+        ttk.Entry(period, textvariable=self.arch_to_time, width=6).grid(row=1, column=2, pady=(2, 0))
+        quick = ttk.Frame(period)
+        quick.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        for text, hours in (("6 ч", 6), ("12 ч", 12), ("сутки", 24)):
+            ttk.Button(quick, text=text, width=6,
+                       command=lambda h=hours: self.archive_preset(h)).pack(side="left", padx=1)
+        ttk.Button(quick, text="весь день", width=9,
+                   command=self.archive_preset_day).pack(side="left", padx=1)
+
+        ttk.Button(tab, text="Показать архив", style="Accent.TButton",
+                   command=self.open_archive).pack(fill="x", pady=(10, 0))
+        ttk.Label(tab, style="Muted.TLabel", wraplength=230, justify="left", text=(
+            "Запись смотрится прямо с камеры, на диск ничего не качается.\n"
+            "Зелёное на шкале - обычная запись, оранжевое - движение.\n"
+            "Клик по шкале - воспроизведение с этого места.\n"
+            "Логин и пароль - учётной записи камеры (как для веб-интерфейса), "
+            "они сохраняются в cameras.json.")).pack(anchor="w", pady=(12, 0))
+
+    def archive_toggle_password(self):
+        self.arch_show_pass = not self.arch_show_pass
+        self.arch_pass_entry.configure(show="" if self.arch_show_pass else "•")
+
+    def archive_preset(self, hours):
+        now = datetime.datetime.now()
+        start = now - datetime.timedelta(hours=hours)
+        self.arch_from_date.set(start.strftime("%d.%m.%Y"))
+        self.arch_from_time.set(start.strftime("%H:%M"))
+        self.arch_to_date.set(now.strftime("%d.%m.%Y"))
+        self.arch_to_time.set(now.strftime("%H:%M"))
+
+    def archive_preset_day(self):
+        now = datetime.datetime.now()
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        self.arch_from_date.set(midnight.strftime("%d.%m.%Y"))
+        self.arch_from_time.set("00:00")
+        self.arch_to_date.set(now.strftime("%d.%m.%Y"))
+        self.arch_to_time.set(now.strftime("%H:%M"))
+
+    def archive_range(self):
+        start = _parse_when(self.arch_from_date.get(), self.arch_from_time.get())
+        end = _parse_when(self.arch_to_date.get(), self.arch_to_time.get())
+        if start is None or end is None:
+            raise ValueError("Не понял дату/время: пиши так - 21.11.2026 и 13:00")
+        if end <= start:
+            raise ValueError("«До» должно быть позже «С»")
+        return start, end
+
+    def fill_archive_list(self, index=None):
+        self.arch_list.delete(0, "end")
+        for cam in self.cameras:
+            self.arch_list.insert("end", cam.name)
+        if not self.cameras:
+            self.archive_cam = None
+            return
+        if index is None:
+            index = self.cameras.index(self.archive_cam) if self.archive_cam in self.cameras else 0
+        index = min(max(index, 0), len(self.cameras) - 1)
+        self.arch_list.selection_clear(0, "end")
+        self.arch_list.selection_set(index)
+        self.archive_pick()
+
+    def archive_pick(self, event=None):
+        selection = self.arch_list.curselection()
+        if not selection:
+            return
+        cam = self.cameras[selection[0]]
+        self.archive_cam = cam
+        info = _cam720_device_info(cam.onvif.host or cam.cfg.get("host", ""))
+        user = cam.cfg.get("archive_user") or (info and info["user"]) or cam.cfg.get("user") or "admin"
+        if "archive_password" in cam.cfg and cam.cfg["archive_password"]:
+            password = cam.cfg["archive_password"]
+        elif info and info["password"]:
+            password = info["password"]
+        else:
+            password = cam.cfg.get("password", "")
+        if info and not cam.cfg.get("tutk_uid"):
+            cam.cfg["tutk_uid"] = info["uid"]
+        self.arch_user.set(user)
+        self.arch_pass.set(password)
+
+    def archive_save(self):
+        cam = self.archive_cam
+        if cam is None:
+            return
+        cam.cfg["archive_user"] = self.arch_user.get().strip() or "admin"
+        cam.cfg["archive_password"] = self.arch_pass.get()
+        self.save_config_quiet()
+
+    def open_archive_button(self):
+        """Кнопка «Архив» в верхней панели: сразу открывает шкалу выбранной камеры."""
+        if not self.cameras:
+            self.set_status("Сначала добавь камеры кнопкой «Камеры…»", error=True)
+            return
+        if not self.panel_visible:
+            self.show_panel(True)
+        self.panel.select(4)
+        if self.selected and self.selected.camera in self.cameras:
+            self.fill_archive_list(self.cameras.index(self.selected.camera))
+        elif self.archive_cam is None:
+            self.fill_archive_list(0)
+        self.open_archive()
+
+    def open_archive(self):
+        if self.archive_cam is None:
+            self.set_status("Выбери камеру в списке", error=True)
+            return
+        self.archive_save()
+        self.archive_stop()
+        self.archive_seq = -1
+        self.archive_photo = None
+        self.archive_visible = True
+        self.archive_frame.place(x=0, y=0, relwidth=1, relheight=1)
+        self.archive_frame.lift()
+        for tile in self.tiles:
+            tile.canvas.grid_remove()
+        self.arch_title.configure(text=self.archive_cam.name)
+        self.archive_load()
+        if self.archive_job is None:
+            self.archive_tick()
+
+    def _cancel_archive_jobs(self):
+        for attr in ("archive_start_job", "archive_seek_job", "archive_retry_job", "archive_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+
+    def close_archive(self):
+        self.archive_stop()
+        self.archive_close_connection()
+        self._cancel_archive_jobs()
+        self.archive_visible = False
+        self.archive_frame.place_forget()
+        self.apply_layout()
+        self.set_status("Архив закрыт")
+
+    def archive_reload(self):
+        if not self.archive_visible:
+            return
+        self.archive_load()
+
+    def archive_load(self):
+        cam = self.archive_cam
+        if cam is None:
+            return
+        self.archive_stop()
+        self.archive_close_connection()
+        self.archive_files = []
+        self.archive_seq = -1
+        self.archive_time = None
+        self.archive_retry = 0
+        self.archive_feedback("Загрузка списка записей...")
+        self.archive_draw_timeline()
+        try:
+            t0, t1 = self.archive_range()
+        except ValueError as error:
+            self.archive_feedback(str(error), True)
+            return
+        self.arch_range_lbl.configure(text=f"{t0:%d.%m %H:%M} — {t1:%d.%m %H:%M}")
+        host = cam.onvif.host or cam.cfg.get("host", "")
+        user = self.arch_user.get().strip() or "admin"
+        password = self.arch_pass.get()
+        self.archive_t0, self.archive_t1 = t0, t1
+
+        def work():
+            dv = None
+            proto = cam.cfg.get("archive_proto")
+            if proto != "tutk":
+                try:
+                    dv = Dvrip(host, user, password)
+                    files = dv.files(t0, t1)
+                    cam.cfg["archive_proto"] = "dvrip"
+                    self.inbox.put(lambda: self.archive_loaded(files, dv))
+                    return
+                except Exception as dv_err:
+                    if dv is not None:
+                        dv.close()
+                        dv = None
+                    if proto == "dvrip":
+                        message = f"Нет доступа к архиву: {dv_err}"
+                        self.inbox.put(lambda: self.archive_feedback(message, True))
+                        return
+            # Fallback / прямой режим для камер CAM720 / JA-A1K (TUTK P2P)
+            try:
+                uid = cam.cfg.get("tutk_uid")
+                if not uid:
+                    info = _cam720_device_info(host)
+                    if info:
+                        uid = info["uid"]
+                        if not password and info["password"]:
+                            password_eff = info["password"]
+                            user_eff = info["user"]
+                        else:
+                            user_eff, password_eff = user, password
+                    else:
+                        uid = tutk_discover_uid(host)
+                        user_eff, password_eff = user, password
+                else:
+                    user_eff, password_eff = user, password
+                if not uid:
+                    raise DvripError("камера не отвечает ни по DVRIP (34567), ни по TUTK P2P")
+                cam.cfg["tutk_uid"] = uid
+                files = tutk_files(uid, user_eff, password_eff, t0, t1)
+                cam.cfg["archive_proto"] = "tutk"
+                self.inbox.put(lambda: self.archive_loaded(files, None))
+            except Exception as error:
+                message = f"Нет доступа к архиву: {error}"
+                self.inbox.put(lambda: self.archive_feedback(message, True))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def archive_loaded(self, files, dv=None):
+        if not self.archive_visible:
+            if dv is not None:
+                dv.close()
+            return
+        if self.arch_dvrip is not None and self.arch_dvrip is not dv:
+            self.arch_dvrip.close()
+        self.arch_dvrip = dv
+        self.archive_files = files
+        self.archive_draw_timeline()
+        self.archive_update_legend()
+        if not files:
+            self.archive_feedback("За выбранный период записей нет")
+            return
+        counts = {}
+        for file in files:
+            tag = next((t for t in _file_tags(file) if t in TAG_COLORS), "R")
+            counts[tag] = counts.get(tag, 0) + 1
+        parts = ", ".join(f"{TAG_NAMES[tag]}: {counts[tag]}" for tag in ("M", "P", "R") if tag in counts)
+        target = files[-2] if len(files) > 1 else files[-1]
+        when = _parse_time(target.get("BeginTime"))
+        if when:
+            self.archive_time = when
+            self.archive_move_playhead()
+        self.archive_feedback(f"Записей: {len(files)} ({parts}) · нажми на шкалу, "
+                              f"чтобы смотреть с нужного времени")
+
+    def archive_update_legend(self):
+        for child in self.arch_legend.winfo_children():
+            child.destroy()
+        present = {tag for file in self.archive_files for tag in _file_tags(file) if tag in TAG_COLORS}
+        for tag in ("M", "P", "R"):
+            if tag in present:
+                ttk.Label(self.arch_legend, text=f"■ {TAG_NAMES[tag]}",
+                          foreground=TAG_COLORS[tag]).pack(side="left", padx=5)
+
+    @staticmethod
+    def archive_tick_step(span):
+        """Шаг подписей на шкале: от 5 минут до 2 суток, чтобы влезло ~8 штук."""
+        for seconds in (300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800):
+            if span / seconds <= 10:
+                return datetime.timedelta(seconds=seconds)
+        return datetime.timedelta(seconds=172800)
+
+    def archive_play_at(self, when, auto=False):
+        if not self.archive_visible or self.archive_cam is None or not self.archive_files or self.archive_t0 is None:
+            return
+        file = next((f for f in self.archive_files
+                     if (_parse_time(f.get("BeginTime")) or when) <= when <=
+                     (_parse_time(f.get("EndTime")) or when)), None)
+        if file is None:
+            # попали в промежуток без записи - показываем ближайший кусок, а не «ничего»
+            known = [f for f in self.archive_files if _parse_time(f.get("BeginTime"))]
+            if not known:
+                self.archive_feedback("За выбранный период записей нет", True)
+                return
+            file = min(known, key=lambda f: abs((_parse_time(f["BeginTime"]) - when).total_seconds()))
+            when = _parse_time(file["BeginTime"])
+        # последний файл камера ещё пишет - его воспроизведение часто не начинается
+        if len(self.archive_files) > 1 and file is self.archive_files[-1]:
+            end = _parse_time(file.get("EndTime"))
+            if end is None or (datetime.datetime.now() - end).total_seconds() < 120:
+                file = self.archive_files[-2]
+                when = _parse_time(file["BeginTime"])
+        if auto:
+            # на повторной попытке начинаем с начала куска - так камера отвечает надёжнее
+            begin = _parse_time(file.get("BeginTime"))
+            if begin:
+                when = begin
+        had_play = self.archive_play is not None
+        self.archive_stop()
+        if not auto:
+            self.archive_restarts = 0
+            self.archive_retry = 0
+        self.archive_time = when
+        self.archive_playing = True
+        self.archive_show_loading(f"Загрузка {when:%H:%M:%S}…")
+        self.archive_feedback(f"Загрузка записи с {when:%H:%M:%S}…")
+        self.archive_move_playhead()
+        for attr in ("archive_start_job", "archive_retry_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                self.root.after_cancel(job)
+                setattr(self, attr, None)
+        # камере нужно время, чтобы отпустить прошлую сессию воспроизведения
+        if had_play:
+            self.archive_start_job = self.root.after(800, lambda: self.archive_begin(when))
+        else:
+            self.archive_begin(when)
+
+    def archive_begin(self, when):
+        self.archive_start_job = None
+        if not self.archive_visible or not self.archive_playing or self.archive_cam is None:
+            return
+        cam = self.archive_cam
+        host = cam.onvif.host or cam.cfg.get("host", "")
+        user = self.arch_user.get().strip() or "admin"
+        password = self.arch_pass.get()
+        end = min(self.archive_t1, when + datetime.timedelta(hours=2))
+        if cam.cfg.get("archive_proto") == "tutk" and cam.cfg.get("tutk_uid"):
+            ch = 0
+            if self.selected and self.selected.camera is cam and self.selected.stream in cam.streams:
+                ch = cam.streams.index(self.selected.stream)
+            self.archive_play = TutkPlayback(
+                cam.cfg["tutk_uid"], user, password, when, end,
+                on_status=lambda text: self.inbox.put(lambda: self.archive_feedback(text)),
+                channel=ch)
+        else:
+            self.archive_play = ArchivePlayback(
+                host, user, password, when, end,
+                on_status=lambda text: self.inbox.put(lambda: self.archive_feedback(text)),
+                dv=None)
+        self.archive_play.start()
+
+    def archive_stop(self):
+        self.archive_playing = False
+        self.archive_hide_loading()
+        play, self.archive_play = self.archive_play, None
+        if play is not None:
+            if self.arch_dvrip is not None:
+                self.arch_dvrip.stop_playback()
+            play.stop()
+
+    def archive_close_connection(self):
+        if self.arch_dvrip is not None:
+            self.arch_dvrip.close()
+            self.arch_dvrip = None
+
+    def archive_toggle(self):
+        if self.archive_playing:
+            play = self.archive_play
+            if play is not None:
+                self.archive_time = play.get()[2]
+            self.archive_stop()
+            self.archive_feedback("Пауза")
+            self.archive_move_playhead()
+        elif self.archive_time:
+            self.archive_play_at(self.archive_time)
+
+    def archive_jump(self, minutes):
+        """Перемотка по записи на N минут (камера не умеет ускоренное воспроизведение)."""
+        if not self.archive_visible or self.archive_time is None or self.archive_t0 is None:
+            return
+        when = self.archive_time + datetime.timedelta(minutes=minutes)
+        when = min(max(when, self.archive_t0), self.archive_t1)
+        self.archive_play_at(when)
+
+    def archive_next_motion(self):
+        """Прыжок к следующему куску с движением."""
+        if not self.archive_visible or not self.archive_files or self.archive_time is None:
+            return
+        for file in self.archive_files:
+            begin = _parse_time(file.get("BeginTime"))
+            if begin and begin > self.archive_time + datetime.timedelta(seconds=2) and \
+                    any(tag in ("M", "P", "H") for tag in _file_tags(file)):
+                self.archive_play_at(begin)
+                return
+        self.archive_feedback("Дальше движений в этом периоде нет")
+
+    def archive_tick(self):
+        self.archive_job = None
+        if not self.archive_visible:
+            return
+        play = self.archive_play
+        if play is not None:
+            frame, seq, when = play.get()
+            if frame is not None and seq != self.archive_seq:
+                self.archive_seq = seq
+                self.archive_draw_frame(frame)
+                if self.archive_loading:
+                    self.archive_hide_loading()
+                    self.archive_feedback(f"Смотрю с {self.archive_time:%H:%M:%S}")
+            if when is not None:
+                self.archive_time = when
+            if not play.is_alive() and self.archive_playing:
+                self.archive_restarts += 1
+                if self.archive_time and self.archive_restarts <= 5 and \
+                        self.archive_time + datetime.timedelta(seconds=2) < self.archive_t1:
+                    nxt = self.archive_time + datetime.timedelta(seconds=1)
+                    self.archive_retry_job = self.root.after(1500, lambda: self.archive_play_at(nxt, auto=True))
+                else:
+                    self.archive_playing = False
+                    self.archive_feedback("Запись закончилась")
+        if self.archive_loading and self.archive_playing and time.time() - self.archive_loading_at > 8:
+            self.archive_hide_loading()
+            if self.archive_retry < 3:
+                self.archive_retry += 1
+                when = self.archive_time
+                self.archive_feedback(f"Камера не ответила, пробую ещё раз ({self.archive_retry}/3)…")
+                self.archive_stop()
+                self.archive_close_connection()
+                self.archive_retry_job = self.root.after(1200, lambda: self.archive_play_at(when, auto=True))
+            else:
+                self.archive_feedback("Камера не отдала видео. Нажми «Смотреть» ещё раз "
+                                      "или выбери другое время.", True)
+                self.archive_stop()
+                self.archive_close_connection()
+        if self.archive_loading:
+            self.arch_pause_btn.configure(text="… загрузка")
+        else:
+            self.arch_pause_btn.configure(text="⏸ Пауза" if self.archive_playing else "▶ Смотреть")
+        self.archive_move_playhead()
+        self.archive_job = self.root.after(100, self.archive_tick)
+
+    def archive_seek(self, event):
+        """Клик/протяжка по шкале: сразу видно, куда попали, а грузим после отпускания."""
+        if not self.archive_visible or not self.archive_files or self.archive_t0 is None:
+            return
+        width = max(self.arch_timeline.winfo_width(), 1)
+        ratio = min(max(event.x / width, 0.0), 1.0)
+        span = (self.archive_t1 - self.archive_t0).total_seconds()
+        self.archive_time = self.archive_t0 + datetime.timedelta(seconds=ratio * span)
+        self.archive_move_playhead()
+        self.archive_show_loading(f"Загрузка {self.archive_time:%H:%M:%S}…")
+        self.archive_feedback(f"Загрузка записи с {self.archive_time:%H:%M:%S}…")
+        if self.archive_seek_job is not None:
+            self.root.after_cancel(self.archive_seek_job)
+        self.archive_seek_job = self.root.after(1500, self.archive_seek_fire)
+
+    def archive_seek_fire(self):
+        if self.archive_seek_job is not None:
+            try:
+                self.root.after_cancel(self.archive_seek_job)
+            except tk.TclError:
+                pass
+            self.archive_seek_job = None
+        if self.archive_visible and self.archive_time:
+            self.archive_play_at(self.archive_time)
+
+    def archive_seek_done(self, event):
+        self.archive_seek_fire()
+
+    def archive_place_loading(self):
+        if self.archive_loading_item is None:
+            return
+        canvas = self.arch_canvas
+        canvas.coords(self.archive_loading_item, max(canvas.winfo_width(), 1) // 2,
+                      max(canvas.winfo_height(), 1) // 2)
+
+    def archive_show_loading(self, text="Загрузка записи…"):
+        self.archive_loading = True
+        self.archive_loading_at = time.time()
+        canvas = self.arch_canvas
+        if self.archive_loading_item is None:
+            self.archive_loading_item = canvas.create_text(0, 0, text=text, fill="#ffd27f",
+                                                           font=("Segoe UI", 14, "bold"), tags="loading")
+        else:
+            canvas.itemconfigure(self.archive_loading_item, text=text, state="normal")
+        self.archive_place_loading()
+        canvas.tag_raise("loading")
+
+    def archive_hide_loading(self):
+        self.archive_loading = False
+        if self.archive_loading_item is not None:
+            self.arch_canvas.itemconfigure(self.archive_loading_item, state="hidden")
+
+    def archive_draw_timeline(self):
+        canvas = self.arch_timeline
+        canvas.delete("all")
+        self.arch_playhead = None
+        width = canvas.winfo_width()
+        if width < 20:
+            width = 600
+        height = canvas.winfo_height() or 78
+        if self.archive_t0 is None:
+            return
+        t0, t1 = self.archive_t0, self.archive_t1
+        span = max((t1 - t0).total_seconds(), 1.0)
+        top, bottom = height - 36, height - 8
+        canvas.create_rectangle(0, 0, width, height, fill="#101113", outline="")
+        step = self.archive_tick_step(span)
+        same_day = t0.date() == t1.date()
+        mark = t0.replace(minute=0, second=0, microsecond=0)
+        while mark <= t1:
+            x = int((mark - t0).total_seconds() / span * width)
+            if 0 <= x <= width:
+                canvas.create_line(x, 4, x, bottom, fill="#2a2d33")
+                label = mark.strftime("%H:%M" if same_day else "%d.%m %H:%M")
+                canvas.create_text(x + 3, 4, text=label, fill=MUTED, anchor="nw", font=("Segoe UI", 8))
+            mark += step
+        for file in self.archive_files:
+            start, end = _parse_time(file.get("BeginTime")), _parse_time(file.get("EndTime"))
+            if start is None or end is None:
+                continue
+            x0 = int((start - t0).total_seconds() / span * width)
+            x1 = max(x0 + 1, int((end - t0).total_seconds() / span * width))
+            tag = next((t for t in _file_tags(file) if t in TAG_COLORS), "R")
+            canvas.create_rectangle(x0, top, min(x1, width), bottom, fill=TAG_COLORS[tag], outline="")
+        self.arch_playhead = canvas.create_line(-10, 2, -10, height - 4, fill="#ff4d4d", width=2)
+        self.archive_move_playhead()
+
+    def archive_move_playhead(self):
+        canvas = getattr(self, "arch_timeline", None)
+        if canvas is None or self.arch_playhead is None or self.archive_t0 is None or self.archive_time is None:
+            return
+        width = canvas.winfo_width() or 600
+        span = max((self.archive_t1 - self.archive_t0).total_seconds(), 1.0)
+        x = int((self.archive_time - self.archive_t0).total_seconds() / span * width)
+        height = canvas.winfo_height() or 78
+        canvas.coords(self.arch_playhead, x, 2, x, height - 4)
+
+    def archive_draw_frame(self, frame):
+        canvas = self.arch_canvas
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        if width < 20 or height < 20:
+            return
+        ih, iw = frame.shape[:2]
+        scale = min(width / iw, height / ih)
+        dw, dh = max(1, int(iw * scale)), max(1, int(ih * scale))
+        resized = cv2.resize(frame, (dw, dh), interpolation=cv2.INTER_AREA)
+        photo = Image.fromarray(cv2.cvtColor(resized, cv2.COLOR_BGR2RGB))
+        if self.archive_photo is None or self.archive_photo.width() != dw or self.archive_photo.height() != dh:
+            self.archive_photo = ImageTk.PhotoImage(photo)
+            canvas.itemconfigure(self.arch_image, image=self.archive_photo)
+        else:
+            self.archive_photo.paste(photo)
+        canvas.coords(self.arch_image, (width - dw) // 2, (height - dh) // 2)
+
+    def archive_feedback(self, text, error=False):
+        self.arch_status_lbl.configure(text=text, foreground="#ff8080" if error else MUTED)
+        if error:
+            self.set_status(text, error=True)
+
+    def archive_download(self):
+        if not self.archive_visible or self.archive_cam is None or not self.archive_files:
+            self.set_status("Сначала открой архив и выбери место на шкале", error=True)
+            return
+        when = self.archive_time or self.archive_t0
+        file = next((f for f in self.archive_files
+                     if (_parse_time(f.get("BeginTime")) or when) <= when <=
+                     (_parse_time(f.get("EndTime")) or when)), None)
+        if file is None:
+            self.set_status("Под курсором нет записи", error=True)
+            return
+        begin, end = _parse_time(file["BeginTime"]), _parse_time(file["EndTime"])
+        REC_DIR.mkdir(exist_ok=True)
+        path = REC_DIR / f"{safe_filename(self.archive_cam.name)}_{begin:%Y-%m-%d_%H-%M-%S}.h264"
+        cam = self.archive_cam
+        host = cam.onvif.host or cam.cfg.get("host", "")
+        user = self.arch_user.get().strip() or "admin"
+        password = self.arch_pass.get()
+        name = file.get("FileName")
+        self.archive_feedback(f"Скачиваю {path.name}...")
+
+        def work():
+            written = 0
+            if cam.cfg.get("archive_proto") == "tutk":
+                self.inbox.put(lambda: self.archive_feedback("Скачивание пока поддерживается только для камер DVRIP", True))
+                return
+            dv = data = None
+            try:
+                dv = Dvrip(host, user, password)
+                data = socket.create_connection((host, DVRIP_PORT), timeout=10)
+                data.settimeout(10)
+                stream = dv.start_stream(data, begin, end, name=name, action="DownloadStart")
+                with open(path, "wb") as out:
+                    while True:
+                        head = _read_all(stream, DVRIP_HEADER.size)
+                        _, _, _, _, _, _, ptype, length = DVRIP_HEADER.unpack(head)
+                        payload = _read_all(stream, length) if length else b""
+                        if ptype not in (1422, 1426) or not payload:
+                            continue
+                        out.write(payload[16:] if written == 0 else payload)
+                        written += len(payload)
+            except (socket.timeout, OSError):
+                pass
+            except Exception as error:
+                self.inbox.put(lambda: self.archive_feedback(f"Скачать не вышло: {error}", True))
+                return
+            finally:
+                if data is not None:
+                    try:
+                        data.close()
+                    except OSError:
+                        pass
+                if dv is not None:
+                    dv.stop_playback()
+                    dv.close()
+            message = f"Скачано {written/1024/1024:.1f} МБ: {REC_DIR.name}\\{path.name} (поток H.264/H.265)"
+            self.inbox.put(lambda: self.archive_feedback(message))
+
+        threading.Thread(target=work, daemon=True).start()
+
     # ------------------------------------------------ состояние окна
     @staticmethod
     def load_ui_state():
@@ -2020,10 +3355,15 @@ class App:
             except OnvifError:
                 pass
         self.remember_hd()
+        self.archive_stop()
+        self.archive_close_connection()
+        self._cancel_archive_jobs()
         state = {"vertical": self.vertical, "panel": self.panel_visible, "speed": round(self.speed.get(), 2),
                  "volume": round(self.volume.get(), 2), "hd_urls": sorted(self.hd_urls),
                  "order": [t.id for t in self.tiles] or self.order,
                  "tab": self.panel.index("current"),
+                 "archive_range": [self.arch_from_date.get(), self.arch_from_time.get(),
+                                   self.arch_to_date.get(), self.arch_to_time.get()],
                  "motion": {"enabled": self.motion_enabled.get(), "sensitivity": round(self.motion_sens.get(), 1),
                             "sound": self.motion_sound.get(), "flash": self.motion_flash.get(),
                             "always": self.motion_always.get(), "off": sorted(self.motion_off)}}
