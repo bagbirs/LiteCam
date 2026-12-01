@@ -1107,15 +1107,17 @@ def tutk_files(uid, user, password, start, end):
 
 
 class TutkPlayback(threading.Thread):
-    """Воспроизведение архива с камеры CAM720/JA-A1K через tutk_bridge.exe."""
+    """Воспроизведение архива с камеры CAM720/JA-A1K через tutk_bridge.exe (1 или 2 потока + скорость)."""
 
-    def __init__(self, uid, user, password, begin, end, on_status, channel=0):
+    def __init__(self, uid, user, password, begin, end, on_status, channel=2, speed=1):
         super().__init__(daemon=True)
         self.uid, self.user, self.password = uid, user, password
         self.begin, self.end = begin, end
         self.on_status = on_status
         self.channel = channel
-        self.frame, self.seq = None, 0
+        self.speed = speed
+        self.frames = {}
+        self.seq = 0
         self.when = begin
         self.lock = threading.Lock()
         self.running = True
@@ -1123,7 +1125,20 @@ class TutkPlayback(threading.Thread):
 
     def get(self):
         with self.lock:
-            return self.frame, self.seq, self.when
+            if not self.frames:
+                return None, self.seq, self.when
+            if len(self.frames) == 1:
+                return next(iter(self.frames.values())), self.seq, self.when
+            f0 = self.frames.get(0)
+            f1 = self.frames.get(1)
+            if f0 is None or f1 is None:
+                return f0 if f0 is not None else f1, self.seq, self.when
+            # Склеиваем 2 потока рядом (одинаковой высоты) для одновременного просмотра
+            if f0.shape[0] != f1.shape[0]:
+                h = min(f0.shape[0], f1.shape[0])
+                f0 = cv2.resize(f0, (max(1, int(f0.shape[1] * h / f0.shape[0])), h), interpolation=cv2.INTER_AREA)
+                f1 = cv2.resize(f1, (max(1, int(f1.shape[1] * h / f1.shape[0])), h), interpolation=cv2.INTER_AREA)
+            return np.hstack((f0, f1)), self.seq, self.when
 
     def stop(self):
         self.running = False
@@ -1145,10 +1160,10 @@ class TutkPlayback(threading.Thread):
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             self.proc = subprocess.Popen(
                 [str(TUTK_BRIDGE), str(dll_dir), "play", self.uid, self.user, self.password,
-                 str(ts), str(self.channel)],
+                 str(ts), str(self.channel), str(self.speed)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
             )
-            codec = av.CodecContext.create("h264", "r")
+            codecs = {}
             stdout = self.proc.stdout
             hdr_struct = struct.Struct("<III")
             pts0 = None
@@ -1156,12 +1171,16 @@ class TutkPlayback(threading.Thread):
                 hdr = stdout.read(12)
                 if len(hdr) < 12:
                     break
-                size, pts, _key = hdr_struct.unpack(hdr)
+                size, pts, flags_val = hdr_struct.unpack(hdr)
+                ch_id = (flags_val >> 8) & 0xFF
                 if size <= 0 or size > 4_000_000:
                     break
                 data = _read_all(stdout, size)
                 if pts0 is None and pts > 0:
                     pts0 = pts
+                codec = codecs.get(ch_id)
+                if codec is None:
+                    codec = codecs[ch_id] = av.CodecContext.create("h264", "r")
                 try:
                     for packet in codec.parse(data):
                         for frame in codec.decode(packet):
@@ -1169,7 +1188,7 @@ class TutkPlayback(threading.Thread):
                             cur_when = (self.begin + datetime.timedelta(seconds=max(0, pts - pts0))
                                         if pts0 and pts >= pts0 else self.begin)
                             with self.lock:
-                                self.frame = image
+                                self.frames[ch_id] = image
                                 self.seq += 1
                                 self.when = cur_when
                 except av.error.InvalidDataError:
@@ -1858,6 +1877,9 @@ class App:
         self.archive_retry_job = None
         self.arch_dvrip = None
         self.archive_retry = 0
+        self.archive_speed = 1
+        self.archive_channel = 2   # 0=канал 0, 1=канал 1, 2=оба потока
+        self.archive_dl_stop = None
 
         self.build_ui()
         self.load_cameras()
@@ -2668,7 +2690,8 @@ class App:
         self.arch_title.pack(side="left", padx=10)
         self.arch_pause_btn = ttk.Button(top, text="▶ Смотреть", width=12, command=self.archive_toggle)
         self.arch_pause_btn.pack(side="right")
-        ttk.Button(top, text="Скачать кусок", command=self.archive_download).pack(side="right", padx=6)
+        self.arch_dl_btn = ttk.Button(top, text="Скачать кусок", command=self.archive_download)
+        self.arch_dl_btn.pack(side="right", padx=6)
         ttk.Button(top, text="Обновить", command=self.archive_reload).pack(side="right", padx=6)
         self.arch_range_lbl = ttk.Label(top, text="", style="Muted.TLabel")
         self.arch_range_lbl.pack(side="right", padx=10)
@@ -2684,8 +2707,21 @@ class App:
                        command=lambda m=minutes: self.archive_jump(m)).pack(side="left", padx=2)
         ttk.Button(nav, text="→ движение", width=12,
                    command=self.archive_next_motion).pack(side="left", padx=(10, 0))
-        ttk.Label(nav, text="(или ←/→ — 1 мин, PgUp/PgDn — 5 мин, пробел — пауза)",
-                  style="Muted.TLabel").pack(side="left", padx=(12, 0))
+        ttk.Separator(nav, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Label(nav, text="Скорость:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        self.arch_speed_btns = {}
+        for spd in (1, 4, 16):
+            b = ttk.Button(nav, text=f"{spd}×", width=4, command=lambda s=spd: self.archive_set_speed(s))
+            b.pack(side="left", padx=1)
+            self.arch_speed_btns[spd] = b
+        ttk.Separator(nav, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Label(nav, text="Поток:", style="Muted.TLabel").pack(side="left", padx=(0, 4))
+        self.arch_ch_btns = {}
+        for ch_id, label in ((2, "Оба"), (0, "1"), (1, "2")):
+            b = ttk.Button(nav, text=label, width=4, command=lambda c=ch_id: self.archive_set_channel(c))
+            b.pack(side="left", padx=1)
+            self.arch_ch_btns[ch_id] = b
+        self._update_archive_toggles()
         self.arch_timeline = tk.Canvas(frame, height=78, bg="#101113", highlightthickness=0, cursor="hand2")
         self.arch_timeline.pack(fill="x", padx=6, pady=(2, 0))
         self.arch_timeline.bind("<Button-1>", self.archive_seek)
@@ -3050,6 +3086,28 @@ class App:
         else:
             self.archive_begin(when)
 
+    def _update_archive_toggles(self):
+        for spd, b in getattr(self, "arch_speed_btns", {}).items():
+            b.configure(style="On.TButton" if spd == self.archive_speed else "TButton")
+        for ch_id, b in getattr(self, "arch_ch_btns", {}).items():
+            b.configure(style="On.TButton" if ch_id == self.archive_channel else "TButton")
+
+    def archive_set_speed(self, speed):
+        if self.archive_speed == speed:
+            return
+        self.archive_speed = speed
+        self._update_archive_toggles()
+        if self.archive_playing and self.archive_time is not None:
+            self.archive_play_at(self.archive_time)
+
+    def archive_set_channel(self, ch_id):
+        if self.archive_channel == ch_id:
+            return
+        self.archive_channel = ch_id
+        self._update_archive_toggles()
+        if self.archive_playing and self.archive_time is not None:
+            self.archive_play_at(self.archive_time)
+
     def archive_begin(self, when):
         self.archive_start_job = None
         if not self.archive_visible or not self.archive_playing or self.archive_cam is None:
@@ -3060,13 +3118,10 @@ class App:
         password = self.arch_pass.get()
         end = min(self.archive_t1, when + datetime.timedelta(hours=2))
         if cam.cfg.get("archive_proto") == "tutk" and cam.cfg.get("tutk_uid"):
-            ch = 0
-            if self.selected and self.selected.camera is cam and self.selected.stream in cam.streams:
-                ch = cam.streams.index(self.selected.stream)
             self.archive_play = TutkPlayback(
                 cam.cfg["tutk_uid"], user, password, when, end,
                 on_status=lambda text: self.inbox.put(lambda: self.archive_feedback(text)),
-                channel=ch)
+                channel=self.archive_channel, speed=self.archive_speed)
         else:
             self.archive_play = ArchivePlayback(
                 host, user, password, when, end,
@@ -3287,6 +3342,9 @@ class App:
         if not self.archive_visible or self.archive_cam is None or not self.archive_files:
             self.set_status("Сначала открой архив и выбери место на шкале", error=True)
             return
+        if self.archive_dl_stop is not None:
+            self.archive_dl_stop.set()
+            return
         when = self.archive_time or self.archive_t0
         file = next((f for f in self.archive_files
                      if (_parse_time(f.get("BeginTime")) or when) <= when <=
@@ -3294,21 +3352,31 @@ class App:
         if file is None:
             self.set_status("Под курсором нет записи", error=True)
             return
-        begin, end = _parse_time(file["BeginTime"]), _parse_time(file["EndTime"])
-        REC_DIR.mkdir(exist_ok=True)
-        path = REC_DIR / f"{safe_filename(self.archive_cam.name)}_{begin:%Y-%m-%d_%H-%M-%S}.h264"
         cam = self.archive_cam
         host = cam.onvif.host or cam.cfg.get("host", "")
         user = self.arch_user.get().strip() or "admin"
         password = self.arch_pass.get()
+
+        if cam.cfg.get("archive_proto") == "tutk" and cam.cfg.get("tutk_uid"):
+            mins = simpledialog.askinteger(
+                "Скачать кусок",
+                f"Сколько минут скачать начиная с {when:%H:%M:%S}?\n"
+                f"Поток: {('оба канала' if self.archive_channel == 2 else f'канал {self.archive_channel + 1}')}",
+                initialvalue=2, minvalue=1, maxvalue=60, parent=self.root
+            )
+            if not mins:
+                return
+            self._archive_download_tutk(cam, user, password, when, mins)
+            return
+
+        begin, end = _parse_time(file["BeginTime"]), _parse_time(file["EndTime"])
+        REC_DIR.mkdir(exist_ok=True)
+        path = REC_DIR / f"{safe_filename(self.archive_cam.name)}_{begin:%Y-%m-%d_%H-%M-%S}.h264"
         name = file.get("FileName")
         self.archive_feedback(f"Скачиваю {path.name}...")
 
         def work():
             written = 0
-            if cam.cfg.get("archive_proto") == "tutk":
-                self.inbox.put(lambda: self.archive_feedback("Скачивание пока поддерживается только для камер DVRIP", True))
-                return
             dv = data = None
             try:
                 dv = Dvrip(host, user, password)
@@ -3340,6 +3408,87 @@ class App:
                     dv.close()
             message = f"Скачано {written/1024/1024:.1f} МБ: {REC_DIR.name}\\{path.name} (поток H.264/H.265)"
             self.inbox.put(lambda: self.archive_feedback(message))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _archive_download_tutk(self, cam, user, password, when, minutes):
+        dll_dir = _cam720_dir()
+        if dll_dir is None or not TUTK_BRIDGE.exists():
+            self.archive_feedback("Нет tutk_bridge.exe или tutk_dlls", True)
+            return
+        REC_DIR.mkdir(exist_ok=True)
+        uid = cam.cfg["tutk_uid"]
+        ch = self.archive_channel
+        stop_ev = threading.Event()
+        self.archive_dl_stop = stop_ev
+        self.arch_dl_btn.configure(text="■ Стоп скач.")
+        self.archive_feedback(f"Скачиваю {minutes} мин с {when:%H:%M:%S}...")
+
+        def work():
+            proc = None
+            outs = {}
+            paths = {}
+            codecs = {}
+            pts0 = None
+            target_sec = minutes * 60
+            try:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(
+                    [str(TUTK_BRIDGE), str(dll_dir), "play", uid, user, password,
+                     str(int(when.timestamp())), str(ch), "16"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
+                )
+                stdout = proc.stdout
+                hdr_struct = struct.Struct("<III")
+                while not stop_ev.is_set():
+                    hdr = stdout.read(12)
+                    if len(hdr) < 12:
+                        break
+                    size, pts, flags_val = hdr_struct.unpack(hdr)
+                    ch_id = (flags_val >> 8) & 0xFF
+                    if size <= 0 or size > 4_000_000:
+                        break
+                    data = _read_all(stdout, size)
+                    if pts0 is None and pts > 0:
+                        pts0 = pts
+                    if pts0 and pts - pts0 > target_sec:
+                        break
+                    if ch_id not in outs:
+                        p = REC_DIR / f"{safe_filename(cam.name)}_ch{ch_id + 1}_{when:%Y-%m-%d_%H-%M-%S}.mp4"
+                        paths[ch_id] = p
+                        out = av.open(str(p), "w", format="mp4", options={"movflags": "frag_keyframe+empty_moov"})
+                        stream = out.add_stream("h264", rate=15)
+                        outs[ch_id] = (out, stream, 0)
+                        codecs[ch_id] = av.CodecContext.create("h264", "r")
+                    out, stream, idx = outs[ch_id]
+                    for pkt in codecs[ch_id].parse(data):
+                        pkt.stream = stream
+                        pkt.pts = idx
+                        pkt.dts = idx
+                        out.mux(pkt)
+                        idx += 1
+                    outs[ch_id] = (out, stream, idx)
+            except Exception as err:
+                self.inbox.put(lambda e=err: self.archive_feedback(f"Скачать не вышло: {e}", True))
+                return
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                for out, stream, _ in outs.values():
+                    try:
+                        out.close()
+                    except Exception:
+                        pass
+                self.inbox.put(lambda: (
+                    setattr(self, "archive_dl_stop", None),
+                    self.arch_dl_btn.configure(text="Скачать кусок")
+                ))
+            names = ", ".join(p.name for p in paths.values())
+            msg = f"Сохранено в {REC_DIR.name}: {names}" if names else "Не удалось получить кадры за этот интервал"
+            self.inbox.put(lambda m=msg: self.archive_feedback(m, not bool(names)))
 
         threading.Thread(target=work, daemon=True).start()
 

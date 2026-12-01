@@ -142,6 +142,24 @@ static int connect_av(const char* uid, const char* user, const char* pwd, int* o
     return 0;
 }
 
+static int emit_frame(int av_h, int ch_id, char* fbuf, int buf_sz) {
+    char finfo[64];
+    int outSize = 0, actualSize = 0, infoSize = 0;
+    unsigned int fidx = 0;
+    int fr = pRecvFrame(av_h, fbuf, buf_sz, &outSize, &actualSize, finfo, sizeof(finfo), &infoSize, &fidx);
+    if (fr > 0) {
+        uint32_t pts = (infoSize >= 12) ? *(uint32_t*)(finfo + 8) : 0;
+        uint32_t key = (infoSize >= 3) ? (uint8_t)finfo[2] : 0;
+        uint32_t flags = (key & 0xff) | ((uint32_t)(ch_id & 0xff) << 8);
+        uint32_t hdr[3] = {(uint32_t)fr, pts, flags};
+        if (fwrite(hdr, 12, 1, stdout) != 1 || fwrite(fbuf, fr, 1, stdout) != 1) {
+            return -999;
+        }
+        return 1;
+    }
+    return fr;
+}
+
 int main(int argc, char** argv) {
     if (argc < 3) {
         fprintf(stderr, "Usage: tutk_bridge <dll_dir> <discover|list|play> ...\n");
@@ -193,7 +211,7 @@ int main(int argc, char** argv) {
                 break;
             }
         }
-        pAvStop(av1);
+        if (av1 >= 0) pAvStop(av1);
         pAvStop(av0);
         pClose(sid);
     } else if (strcmp(mode, "play") == 0 && argc >= 7) {
@@ -201,7 +219,8 @@ int main(int argc, char** argv) {
         const char* user = argv[4];
         const char* pwd = argv[5];
         uint64_t ts = _strtoui64(argv[6], NULL, 10);
-        int ch = (argc >= 8) ? atoi(argv[7]) : 0; // 0 -> av0, 1 -> av1
+        int ch = (argc >= 8) ? atoi(argv[7]) : 2;      // 0=ch0, 1=ch1, 2=both
+        int speed = (argc >= 9) ? atoi(argv[8]) : 1;   // 1, 4, 16
         _setmode(_fileno(stdout), _O_BINARY);
 
         int sid = -1, av0 = -1, av1 = -1;
@@ -213,41 +232,46 @@ int main(int argc, char** argv) {
         }
         ListReq lreq = {0, ts, 0};
         pSend(av0, 66328, (const char*)&lreq, sizeof(lreq));
-        char lbuf[65536];
-        unsigned int lio = 0;
-        pRecv(av0, &lio, lbuf, sizeof(lbuf), 2000);
+        char buf[65536];
+        unsigned int ioType = 0;
+        pRecv(av0, &ioType, buf, sizeof(buf), 2000);
+
         PlayReq preq = {16, 0, ts, 0};
         pSend(av0, 66332, (const char*)&preq, sizeof(preq));
-        char buf[4096];
-        unsigned int ioType = 0;
-        int rplay = pRecv(av0, &ioType, buf, sizeof(buf), 3000);
-        
-        int av_stream = (ch == 1 && av1 >= 0) ? av1 : av0;
+        pRecv(av0, &ioType, buf, sizeof(buf), 3000);
+
+        if (speed == 4 || speed == 16) {
+            PlayReq sreq = {(uint32_t)(speed == 16 ? 23 : 22), 0, 0, 0};
+            pSend(av0, 66332, (const char*)&sreq, sizeof(sreq));
+            pRecv(av0, &ioType, buf, sizeof(buf), 2000);
+        }
+
         char* fbuf = (char*)malloc(524288);
-        char finfo[64];
-        int outSize = 0, actualSize = 0, infoSize = 0;
-        unsigned int fidx = 0;
         int empty_loops = 0;
-        while (empty_loops < 250) { // ~10s without frames
-            int fr = pRecvFrame(av_stream, fbuf, 524288, &outSize, &actualSize, finfo, sizeof(finfo), &infoSize, &fidx);
-            if (fr > 0) {
+        while (empty_loops < 300) {
+            int got = 0;
+            if (ch == 0 || (ch == 2)) {
+                int r0 = emit_frame(av0, 0, fbuf, 524288);
+                if (r0 == -999) break;
+                if (r0 > 0) got = 1;
+            }
+            if ((ch == 1 || ch == 2) && av1 >= 0) {
+                int r1 = emit_frame(av1, 1, fbuf, 524288);
+                if (r1 == -999) break;
+                if (r1 > 0) got = 1;
+            }
+            if (got) {
                 empty_loops = 0;
-                uint32_t pts = (infoSize >= 12) ? *(uint32_t*)(finfo + 8) : 0;
-                uint8_t key = (infoSize >= 3) ? (uint8_t)finfo[2] : 0;
-                uint32_t hdr[3] = {(uint32_t)fr, pts, (uint32_t)key};
-                if (fwrite(hdr, 12, 1, stdout) != 1 || fwrite(fbuf, fr, 1, stdout) != 1) {
-                    break;
-                }
                 fflush(stdout);
             } else {
                 empty_loops++;
-                Sleep(30);
+                Sleep(20);
             }
         }
         free(fbuf);
         preq.cmd = 1;
         pSend(av0, 66332, (const char*)&preq, sizeof(preq));
-        pAvStop(av1);
+        if (av1 >= 0) pAvStop(av1);
         pAvStop(av0);
         pClose(sid);
     }
